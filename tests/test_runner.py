@@ -329,3 +329,40 @@ def test_a_second_identical_cycle_places_nothing_new(db, workdir):
     assert first == 1
     assert r.stats.placed == 1, "the second cycle re-sent an unchanged quote"
     assert r.stats.unchanged >= 1
+
+
+# --------------------------------------------------------------------------- #
+# The snapshot is scoped to ONE venue.
+# --------------------------------------------------------------------------- #
+def test_the_snapshot_never_mixes_venues(db):
+    """Two venues, one shared ticker string, and only the asked-for one returns.
+
+    The schema keys on (venue, ticker, observed_at_us) but `build_snapshot`
+    grouped by ticker alone and built every model without a `venue=`, so the
+    `core.models` defaults stamped KALSHI on whatever came back. With a second
+    venue recording into the same database that is not a cosmetic mislabel: the
+    runner would hand those rows to a Kalshi bound Executor with another
+    venue's identifier sitting in the ticker field. The collision is the second
+    half, newest write wins and the other venue's book disappears.
+    """
+    from runner import build_snapshot
+
+    ts = now_us()
+    for venue, bid, ask in ((Venue.KALSHI, 40, 42), (Venue.POLYMARKET_US, 10, 12)):
+        db.conn.execute(
+            """INSERT INTO market_snapshots
+               (venue, ticker, event_ticker, series_ticker, title, status,
+                yes_bid, yes_ask, yes_bid_size, yes_ask_size, volume,
+                volume_24h, open_interest, observed_at_us, rules_hash)
+               VALUES (?,?,?,?,?,'active',?,?,5,5,100,100,0,?,'')""",
+            (venue.value, "SHARED-TICKER", "EV", "SER", "t", bid, ask, ts),
+        )
+    db.conn.commit()
+
+    kalshi = build_snapshot(db, bankroll_cents=BANKROLL, venue=Venue.KALSHI)
+    assert [m.yes_bid for m in kalshi.markets] == [40]
+    assert all(m.venue is Venue.KALSHI for m in kalshi.markets)
+
+    poly = build_snapshot(db, bankroll_cents=BANKROLL, venue=Venue.POLYMARKET_US)
+    assert [m.yes_bid for m in poly.markets] == [10]
+    assert all(m.venue is Venue.POLYMARKET_US for m in poly.markets)

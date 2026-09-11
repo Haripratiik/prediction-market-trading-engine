@@ -86,8 +86,19 @@ MAX_QUOTE_AGE_US = 300_000_000        # 5 minutes
 
 def build_snapshot(db: Database, *, bankroll_cents: int,
                    limit: int = 3000,
-                   max_age_us: int = MAX_QUOTE_AGE_US) -> MarketSnapshot:
-    """Assemble the sleeve's view from the LATEST recorded snapshot per ticker.
+                   max_age_us: int = MAX_QUOTE_AGE_US,
+                   venue: Venue = Venue.KALSHI) -> MarketSnapshot:
+    """Assemble the sleeve's view from the LATEST recorded snapshot per venue and ticker.
+
+    ONE VENUE PER SNAPSHOT, and the filter is not optional. The schema keys on
+    `(venue, ticker, observed_at_us)` but this query used to group by ticker
+    alone and build every model without a `venue=`, so the defaults in
+    `core.models` stamped KALSHI on whatever came back. The moment a second
+    venue writes into the same database that is not a mislabel, it is a live
+    order: the runner would hand Polymarket rows to a Kalshi bound Executor
+    with a conditionId sitting in the ticker field. Grouping by ticker alone
+    also let two venues sharing a ticker string collide, newest write wins,
+    with the other venue's book silently gone.
 
     Point-in-time by construction: every row is the newest observation at or
     before now, never a later one (R5a) -- and never one so old that it cannot
@@ -100,10 +111,12 @@ def build_snapshot(db: Database, *, bankroll_cents: int,
     rows = db.conn.execute(
         """SELECT m.* FROM market_snapshots m
            JOIN (SELECT ticker, MAX(observed_at_us) AS t
-                 FROM market_snapshots WHERE observed_at_us <= ?
+                 FROM market_snapshots
+                 WHERE observed_at_us <= ? AND venue = ?
                  GROUP BY ticker) latest
              ON m.ticker = latest.ticker AND m.observed_at_us = latest.t
-           WHERE m.yes_bid IS NOT NULL AND m.yes_ask IS NOT NULL
+           WHERE m.venue = ?
+             AND m.yes_bid IS NOT NULL AND m.yes_ask IS NOT NULL
              AND m.volume_24h > 0
              -- ONLY tradeable markets.  Without this filter the latest snapshot
              -- admitted 431 `finalized` and 36 `determined` markets -- already
@@ -113,11 +126,12 @@ def build_snapshot(db: Database, *, bankroll_cents: int,
              AND m.status = 'active'
              AND m.observed_at_us >= ?
            ORDER BY m.volume_24h DESC LIMIT ?""",
-        (ts, ts - max_age_us, limit),
+        (ts, venue.value, venue.value, ts - max_age_us, limit),
     ).fetchall()
 
     markets = tuple(
         Market(
+            venue=venue,
             ticker=r["ticker"], event_ticker=r["event_ticker"] or "",
             series_ticker=r["series_ticker"] or "", title=r["title"] or "",
             status=r["status"] or "", yes_bid=r["yes_bid"], yes_ask=r["yes_ask"],
@@ -136,12 +150,14 @@ def build_snapshot(db: Database, *, bankroll_cents: int,
         for r in db.conn.execute(
             f"""SELECT e.* FROM event_snapshots e
                 JOIN (SELECT event_ticker, MAX(observed_at_us) t FROM event_snapshots
+                      WHERE venue = ?
                       GROUP BY event_ticker) l
                   ON e.event_ticker = l.event_ticker AND e.observed_at_us = l.t
-                WHERE e.event_ticker IN ({q})""",
-            tuple(wanted_events),
+                WHERE e.venue = ? AND e.event_ticker IN ({q})""",
+            (venue.value, venue.value, *wanted_events),
         ):
             events[r["event_ticker"]] = Event(
+                venue=venue,
                 event_ticker=r["event_ticker"], series_ticker=r["series_ticker"] or "",
                 category=r["category"] or "", title=r["title"] or "",
                 mutually_exclusive=bool(r["mutually_exclusive"]),
