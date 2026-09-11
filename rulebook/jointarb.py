@@ -37,12 +37,26 @@ truncation.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from typing import Callable, Iterable
 
 import numpy as np
 from scipy.optimize import linprog
+
+from venues.kalshi.grammar import PERIOD_MARKERS, board_grid, is_full_game, parse_leg, required_grid
+
+__all__ = [
+    "MAX_GOALS",
+    "PERIOD_MARKERS",
+    "JointResult",
+    "Leg",
+    "board_grid",
+    "check",
+    "is_full_game",
+    "parse_leg",
+    "required_grid",
+    "states",
+]
 
 #: Goals per side the grid covers.  A soccer scoreline beyond this is far rarer
 #: than one tick, and anything outside falls into the free OTHER state.
@@ -77,131 +91,14 @@ def states(max_goals: int = MAX_GOALS) -> list[tuple[int, int]]:
     return [(h, a) for h in range(max_goals + 1) for a in range(max_goals + 1)]
 
 
-def required_grid(suffixes: Iterable[str]) -> int:
-    """Largest threshold any market on this board refers to.
-
-    The state space has to FIT THE SPORT. A grid of 0-9 per side is soccer; a
-    WNBA total of "over 160.5 points" cannot be represented on it at all, and
-    the LP then reports a 76 cent violation that is entirely an artifact of the
-    board not fitting the grid. Sizing from the quoted thresholds removes the
-    assumption: a basketball board asks for a grid that a caller can refuse.
-
-    CALLERS MUST PASS OUTCOME SUFFIXES ONLY -- see `board_grid`. Kalshi tickers
-    are `SERIES-GAMECODE-SUFFIX`, but a few carry no outcome suffix at all, so
-    a naive `ticker.split("-")[-1]` yields the GAME CODE: the digits of
-    `26AUG261610PITSD` run together into a threshold of 261610. That
-    direction is safe (a larger grid only gives the LP more freedom, so it can
-    never manufacture a violation) but it silently costs coverage.
-    """
-    biggest = 0
-    for suf in suffixes:
-        for m in re.finditer(r"(\d+)", suf.upper()):
-            biggest = max(biggest, int(m.group(1)))
-    return biggest
-
-
-def board_grid(markets: Iterable[tuple[str, str]], home: str, away: str) -> int:
-    """Grid size needed by the legs that actually PARSE, ignoring the rest.
-
-    `markets` is (series, suffix) pairs. A leg that `parse_leg` refuses -- a
-    first-half market, a tennis match, an unrecognised suffix -- never enters
-    the LP, so its digits must not size the grid either.
-    """
-    return required_grid(
-        suf for series, suf in markets
-        if parse_leg(series, suf, home, away) is not None
-    )
-
-
 # --------------------------------------------------------------------------- #
-# Ticker parsing.  Kalshi's convention on these series is uniform: the trailing
-# number k means "more than k - 0.5", i.e. ">= k".
+# Ticker parsing lives in `venues.kalshi.grammar`, not here.  `parse_leg`,
+# `is_full_game`, `PERIOD_MARKERS`, `required_grid` and `board_grid` are
+# re-exported above so this module keeps its public surface, but the knowledge
+# of what a digit in a Kalshi suffix MEANS is the venue's, and the LP below is
+# not.  Every guard those parsers carry (the first-half TOTAL trap, the WNBA
+# grid trap, the game-code trap) moved with them.
 # --------------------------------------------------------------------------- #
-#: Series segments that restrict a market to PART of the game.  These must never
-#: be scored against the full-time state space: `KXLALIGA1HTOTAL` ends in
-#: "TOTAL" but "over 1.5 goals in the first half" is a different question from
-#: "over 1.5 goals in the match".  Matching on `endswith` alone pulled first and
-#: second half markets into the full-time board and manufactured violations of
-#: 14 to 24 cents, which is what a mis-parsed leg always looks like: far too
-#: large to be real.
-PERIOD_MARKERS: tuple[str, ...] = ("1H", "2H", "F3", "F5", "F7", "1P", "2P", "3P")
-
-
-def is_full_game(series: str) -> bool:
-    """Does this series price the WHOLE game, rather than a period of it?"""
-    s = series.upper()
-    body = s
-    for prefix in ("KX",):
-        if body.startswith(prefix):
-            body = body[len(prefix):]
-    return not any(mark in body for mark in PERIOD_MARKERS)
-
-
-def parse_leg(series: str, suffix: str, home: str, away: str
-              ) -> Callable[[int, int], bool] | None:
-    """Map one market suffix onto the set of scorelines it pays on.
-
-    Returns None when the suffix is not understood, which is treated as "leave
-    this market out" rather than guessed at -- a mis-parsed leg would invent an
-    arbitrage that is not there, which is the failure mode this whole project
-    keeps running into.
-    """
-    s = series.upper()
-    up = suffix.upper()
-
-    # A period-restricted market lives on a different state space entirely.
-    if not is_full_game(s):
-        return None
-
-    if s.endswith("SCORE"):
-        # RMA1RSO0 -> home scored 1, away scored 0
-        m = re.fullmatch(rf"{home}(\d+){away}(\d+)", up)
-        if not m:
-            return None
-        h, a = int(m.group(1)), int(m.group(2))
-        return lambda x, y, h=h, a=a: x == h and y == a
-
-    if s.endswith("BTTS"):
-        return lambda x, y: x >= 1 and y >= 1
-
-    if s.endswith("GAME"):
-        if up == home:
-            return lambda x, y: x > y
-        if up == away:
-            return lambda x, y: y > x
-        if up in ("TIE", "DRAW"):
-            return lambda x, y: x == y
-        return None
-
-    if s.endswith("TEAMTOTAL"):
-        m = re.fullmatch(r"([A-Z]+)(\d+)", up)
-        if not m:
-            return None
-        team, k = m.group(1), int(m.group(2))
-        if team == home:
-            return lambda x, y, k=k: x >= k
-        if team == away:
-            return lambda x, y, k=k: y >= k
-        return None
-
-    if s.endswith("SPREAD"):
-        m = re.fullmatch(r"([A-Z]+)(\d+)", up)
-        if not m:
-            return None
-        team, k = m.group(1), int(m.group(2))
-        if team == home:
-            return lambda x, y, k=k: x - y >= k
-        if team == away:
-            return lambda x, y, k=k: y - x >= k
-        return None
-
-    if s.endswith("TOTAL"):
-        if not up.isdigit():
-            return None
-        k = int(up)
-        return lambda x, y, k=k: x + y >= k
-
-    return None
 
 
 # --------------------------------------------------------------------------- #

@@ -56,7 +56,6 @@ actually agree is a directional bet wearing a hedge costume.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -64,6 +63,13 @@ from typing import Any, Final
 
 from core.models import Event, Market
 from rulebook.exhaustiveness import Verdict
+from venues.kalshi.grammar import (
+    LadderDirection,
+    Strike,
+    StrikeKind,
+    ladder_direction,
+    parse_strike,
+)
 
 __all__ = [
     "MIN_NET_CENTS",
@@ -128,163 +134,20 @@ MIN_NET_CENTS: Final[dict[LinkType, float]] = {
 
 
 # --------------------------------------------------------------------------- #
-# Strike parsing -- the ladder detector's foundation
+# Symbol grammar.  `parse_strike`, `Strike`, `StrikeKind`, `ladder_direction`
+# and `LadderDirection` live in `venues.kalshi.grammar` and are re-exported
+# through `__all__` above.  Reading a strike code out of a ticker, and reading a
+# direction out of a title, are the two places this module knew something Kalshi
+# specific; the ladder graph, the link taxonomy and the human sign-off gate
+# below are not.
+#
+# The guards moved with them: the ORDER of the direction patterns (a negated
+# comparative contains its own plain form, and getting it backwards inverts
+# every L2 link), the mandatory letter prefix on a strike code (which keeps an
+# event suffix like `-26AUG26` from being read as a strike), and the refusal to
+# infer direction from prices (which would make every ladder correctly ordered
+# by construction and delete the sleeve's entire signal).
 # --------------------------------------------------------------------------- #
-class StrikeKind(StrEnum):
-    THRESHOLD = "T"     # cumulative one-sided condition; ladder is MONOTONE
-    BUCKET = "B"        # a between-range; the ticker carries the MIDPOINT
-    OTHER = "?"         # a code we do not recognise -- never laddered
-
-
-# Kalshi market tickers are `<event_ticker>-<strike_code>`, e.g.
-#   KXNCAAFTOTAL-25AUG23MICHOSU-T45.5   threshold at 45.5
-#   KXHIGHNY-26AUG26-B84.5              bucket whose MIDPOINT is 84.5
-#   KXFED-27APR-T4.25                   threshold at 4.25
-#   KXNCAAFSPREAD-25SEP06ALAWIS-T-3.5   NEGATIVE threshold -- the value carries
-#                                       its own '-', which is why this is a
-#                                       regex and not `ticker.rsplit("-")`.
-# The letter prefix is mandatory, which is what keeps an event suffix like
-# `-26AUG26` (leading digit) from being mistaken for a strike.
-_STRIKE_RE: Final[re.Pattern[str]] = re.compile(
-    r"-(?P<code>[A-Z]{1,2})(?P<value>-?\d+(?:\.\d+)?)$"
-)
-_STRIKE_SUFFIX_RE: Final[re.Pattern[str]] = re.compile(
-    r"^(?P<code>[A-Z]{1,2})(?P<value>-?\d+(?:\.\d+)?)$"
-)
-
-_KIND_BY_CODE: Final[dict[str, StrikeKind]] = {
-    "T": StrikeKind.THRESHOLD,
-    "B": StrikeKind.BUCKET,
-}
-
-_NUM = r"-?[\d,]+(?:\.\d+)?"
-_TITLE_RANGE_RE: Final[re.Pattern[str]] = re.compile(
-    rf"\bbetween\s+\$?({_NUM})\s+and\s+\$?({_NUM})", re.IGNORECASE
-)
-_TITLE_OR_MORE_RE: Final[re.Pattern[str]] = re.compile(
-    rf"\$?({_NUM})\s*(?:%|percent)?\s+or\s+"
-    r"(?:more|above|higher|greater|less|below|lower|fewer)\b",
-    re.IGNORECASE,
-)
-_TITLE_COMPARATIVE_RE: Final[re.Pattern[str]] = re.compile(
-    r"\b(?:above|over|below|under|more\s+than|less\s+than|greater\s+than|"
-    rf"fewer\s+than|at\s+least|at\s+most|exceeds?)\s+\$?({_NUM})",
-    re.IGNORECASE,
-)
-
-
-@dataclass(frozen=True, slots=True)
-class Strike:
-    """One rung of a ladder: the market plus the number that orders it."""
-
-    ticker: str
-    kind: StrikeKind
-    value: float
-    code: str = ""          # raw suffix as it appeared, e.g. "T45.5"
-    from_title: bool = False
-
-
-def _to_float(raw: str) -> float | None:
-    try:
-        return float(raw.replace(",", ""))
-    except ValueError:
-        return None
-
-
-def parse_strike(
-    ticker: str, *, event_ticker: str = "", title: str = ""
-) -> Strike | None:
-    """Extract the ordering number from a Kalshi market ticker, or its title.
-
-    The event-ticker prefix is preferred when known, because Kalshi guarantees
-    `market_ticker == event_ticker + "-" + strike_code`; the trailing regex is
-    the fallback for snapshots that did not carry the event.
-    """
-    suffix = ""
-    if event_ticker and ticker.startswith(event_ticker + "-"):
-        suffix = ticker[len(event_ticker) + 1:]
-        m = _STRIKE_SUFFIX_RE.match(suffix)
-    else:
-        m = _STRIKE_RE.search(ticker)
-    if m is not None:
-        value = _to_float(m.group("value"))
-        if value is not None:
-            code = m.group("code")
-            return Strike(
-                ticker=ticker,
-                kind=_KIND_BY_CODE.get(code, StrikeKind.OTHER),
-                value=value,
-                code=code + m.group("value"),
-            )
-    return _parse_strike_from_title(ticker, title)
-
-
-def _parse_strike_from_title(ticker: str, title: str) -> Strike | None:
-    """Fallback for tickers with no strike code.  Ranges become MIDPOINTS, which
-    is the same convention Kalshi's own `B` codes use."""
-    if not title:
-        return None
-    rng = _TITLE_RANGE_RE.search(title)
-    if rng is not None:
-        lo, hi = _to_float(rng.group(1)), _to_float(rng.group(2))
-        if lo is not None and hi is not None:
-            return Strike(ticker, StrikeKind.BUCKET, (lo + hi) / 2.0,
-                          code="", from_title=True)
-    for pattern in (_TITLE_OR_MORE_RE, _TITLE_COMPARATIVE_RE):
-        hit = pattern.search(title)
-        if hit is not None:
-            value = _to_float(hit.group(1))
-            if value is not None:
-                return Strike(ticker, StrikeKind.THRESHOLD, value,
-                              code="", from_title=True)
-    return None
-
-
-# --------------------------------------------------------------------------- #
-# Ladder direction
-# --------------------------------------------------------------------------- #
-class LadderDirection(StrEnum):
-    ABOVE = "above"     # P DECREASES with the strike: P(>40) >= P(>45)
-    BELOW = "below"     # P INCREASES with the strike: P(<40) <= P(<45)
-
-
-# Order matters: the negated comparatives must be tested BEFORE the plain ones,
-# because "no more than 45" is an UPPER bound and contains the substring
-# "more than".  Getting this backwards inverts every L2 link on the ladder and
-# turns a hedge into a doubled directional bet.
-_DIRECTION_PATTERNS: Final[tuple[tuple[re.Pattern[str], LadderDirection], ...]] = (
-    (re.compile(r"\bno[t]?\s+(?:more|higher|greater)\s+than\b", re.I), LadderDirection.BELOW),
-    (re.compile(r"\bno[t]?\s+(?:less|fewer|lower)\s+than\b", re.I), LadderDirection.ABOVE),
-    (re.compile(r"\b(?:above|over|greater\s+than|more\s+than|at\s+least|"
-                r"higher\s+than|exceeds?|exceeding)\b", re.I), LadderDirection.ABOVE),
-    (re.compile(r"\bor\s+(?:more|above|higher|greater)\b", re.I), LadderDirection.ABOVE),
-    (re.compile(r"\b(?:below|under|less\s+than|fewer\s+than|at\s+most|"
-                r"lower\s+than)\b", re.I), LadderDirection.BELOW),
-    (re.compile(r"\bor\s+(?:less|below|lower|fewer)\b", re.I), LadderDirection.BELOW),
-    (re.compile(r"(?:>=|≥|>)"), LadderDirection.ABOVE),
-    (re.compile(r"(?:<=|≤|<)"), LadderDirection.BELOW),
-)
-
-
-def _direction_of_title(title: str) -> LadderDirection | None:
-    for pattern, direction in _DIRECTION_PATTERNS:
-        if pattern.search(title or ""):
-            return direction
-    return None
-
-
-def ladder_direction(titles: Iterable[str]) -> LadderDirection | None:
-    """The unanimous direction stated by the titles, or None.
-
-    DELIBERATELY NOT INFERRED FROM PRICES.  If the direction were read off the
-    observed ordering, every ladder would be "correctly ordered" by construction
-    and the sleeve's entire signal would vanish.  A ladder whose titles do not
-    state a direction is simply not laddered here.
-    """
-    found = {d for d in (_direction_of_title(t) for t in titles) if d is not None}
-    if len(found) == 1:
-        return found.pop()
-    return None
 
 
 # --------------------------------------------------------------------------- #

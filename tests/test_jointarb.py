@@ -179,6 +179,25 @@ def test_a_game_code_is_not_a_scoring_threshold():
     assert board_grid(board, "PIT", "SD") == 9               # the fix
 
 
+def test_every_leg_kind_validates_its_own_suffix():
+    """The game-code guard had a hole in the one branch that never looked.
+
+    `parse_leg` refuses an unrecognised suffix everywhere except BTTS, which
+    used to return an indicator for ANY suffix without reading it. So a BTTS
+    ticker carrying a game code parsed, entered the board, and its digits sized
+    the grid: 261610 for a soccer match.
+
+    My earlier test missed this because it used `KXMLBERA`, a series `parse_leg`
+    rejects for an unrelated reason, so it never exercised the hole at all.
+    """
+    holed = [("KXLALIGAGAME", "RMA"),
+             ("KXLALIGABTTS", "26AUG261610PITSD"),   # game code, not an outcome
+             ("KXLALIGATOTAL", "3")]
+    assert board_grid(holed, HOME, AWAY) == 3
+    assert parse_leg("KXLALIGABTTS", "26AUG261610PITSD", HOME, AWAY) is None
+    assert parse_leg("KXLALIGABTTS", "BTTS", HOME, AWAY) is not None
+
+
 def test_a_half_time_market_does_not_size_the_full_time_grid():
     """A period leg never enters the LP, so its digits must not size the grid."""
     board = [("KXLALIGATOTAL", "3"), ("KXLALIGA1HTOTAL", "7")]

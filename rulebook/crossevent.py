@@ -47,15 +47,28 @@ trade on its own.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from collections.abc import Mapping
 from typing import Iterable
 
 from rulebook.links import Link, LinkSource, implication_link
+from venues.kalshi.grammar import INF, parse_bucket, parse_threshold
 
-#: A bucket with no upper edge, used for the ">89 deg" tail.
-INF = 10_000
+__all__ = [
+    "INF",
+    "Bucket",
+    "CrossViolation",
+    "Threshold",
+    "TieLegs",
+    "advance_links",
+    "check_advance",
+    "check_high",
+    "check_low",
+    "covers_downward",
+    "covers_upward",
+    "parse_bucket",
+    "parse_threshold",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,39 +109,11 @@ class CrossViolation:
 
 
 # --------------------------------------------------------------------------- #
-# Titles, not tickers.  Ticker suffixes on these series encode the same number
-# three different ways (B82.5, T82, T83.99); the prose says what it means.
-# --------------------------------------------------------------------------- #
-_RANGE = re.compile(r"be\s+(-?\d+)\s*-\s*(-?\d+)\s*.?\s*(?:deg|$|on)", re.I)
-_BELOW = re.compile(r"be\s*<\s*(-?\d+)", re.I)
-_ABOVE = re.compile(r"be\s*>\s*(-?\d+)", re.I)
-_HOURLY = re.compile(r"above\s+(-?\d+)(?:\.(\d+))?\s*.?\s*(?:deg|on)", re.I)
-
-
-def parse_bucket(title: str) -> tuple[int, int] | None:
-    """`(lo, hi)` in whole degrees, inclusive, or None if not a bucket title."""
-    m = _RANGE.search(title)
-    if m:
-        return int(m.group(1)), int(m.group(2))
-    m = _BELOW.search(title)
-    if m:
-        return -INF, int(m.group(1)) - 1          # "<82" -> max is 81 or less
-    m = _ABOVE.search(title)
-    if m:
-        return int(m.group(1)) + 1, INF           # ">89" -> max is 90 or more
-    return None
-
-
-def parse_threshold(title: str) -> int | None:
-    """Smallest whole degree that satisfies "above 83.99 deg", i.e. 84."""
-    m = _HOURLY.search(title)
-    if not m:
-        return None
-    whole = int(m.group(1))
-    # Readings are whole degrees, so "above 83.99" and "above 83" both mean 84.
-    return whole + 1
-
-
+# Title parsing (`parse_bucket`, `parse_threshold`) and the `INF` sentinel live
+# in `venues.kalshi.grammar`, re-exported above.  They read TITLES rather than
+# tickers because ticker suffixes on these series encode the same number three
+# different ways (B82.5, T82, T83.99) and only the prose says what it means.
+# The hedging logic below is venue-neutral and stays here.
 # --------------------------------------------------------------------------- #
 def covers_upward(buckets: Iterable[Bucket], at_least: int) -> bool:
     """Do these buckets TILE [at_least, inf) with no gap?
