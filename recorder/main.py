@@ -22,7 +22,8 @@ from pathlib import Path
 
 from core.db import Database
 from core.models import now_us
-from venues.kalshi.client import PROD_BASE, KalshiClient, KalshiError
+from venues.base import UniverseSource, VenueError
+from venues.kalshi.client import PROD_BASE, KalshiClient
 
 KILL_FILE = Path("KILL")
 
@@ -45,7 +46,16 @@ class RecorderStats:
 
 
 class Recorder:
-    def __init__(self, db: Database, client: KalshiClient, *, max_pages: int = 400) -> None:
+    def __init__(self, db: Database, client: UniverseSource, *,
+                 max_pages: int = 400) -> None:
+        """`client` is any `venues.base.UniverseSource`.
+
+        Two methods: the whole universe sweep and the series map.  A recorder
+        that named `KalshiClient` here could not be pointed at a second venue and
+        could not be driven by an in-memory fake, and both of those are the same
+        problem.  `KalshiClient` still satisfies it, structurally and unchanged;
+        `main()` below is the composition root that picks it.
+        """
         self.db = db
         self.client = client
         self.max_pages = max_pages
@@ -96,7 +106,7 @@ class Recorder:
                     f"{time.monotonic()-t0:.1f}s | {self.stats.report()}",
                     flush=True,
                 )
-            except KalshiError as exc:
+            except VenueError as exc:
                 self.stats.errors += 1
                 print(f"[recorder] API error: {exc}", file=sys.stderr, flush=True)
             except Exception as exc:        # keep the recorder alive

@@ -36,16 +36,17 @@ from __future__ import annotations
 import argparse
 import signal
 import time
-import uuid
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Iterator
 
 from core.db import Database
 from core.models import now_us
-from venues.kalshi.client import PROD_BASE, KalshiClient, KalshiError
+from venues.base import CandleSource, VenueError
+from venues.kalshi.client import PROD_BASE, KalshiClient
 
-#: Kalshi rejects windows wider than this for 1-minute candles, so a long-lived
-#: market has to be walked in chunks rather than asked for in one call.
+#: Fallback window width for a source that does not declare its own cap.  Kalshi
+#: rejects windows wider than this for 1-minute candles, so a long-lived market
+#: has to be walked in chunks rather than asked for in one call.
 MAX_WINDOW_S: int = 7 * 86_400
 
 
@@ -81,14 +82,29 @@ class HistoryStats:
 
 @dataclass
 class HistoryRecorder:
-    """Fetches candlestick history and stores it append-only."""
+    """Fetches candlestick history and stores it append-only.
+
+    `client` is any `venues.base.CandleSource`, which is one method wide.  This
+    module used to type it `KalshiClient` and then reach past that type into
+    `_request` with a Kalshi URL, so the recorder held both the venue's identity
+    and its path shapes.  Both now live in the client.
+    """
 
     db: Database
-    client: KalshiClient
+    client: CandleSource
     period_minutes: int = 1
     sleep_between: float = 0.15
+    #: 0 means "ask the source", which is the normal case.  A source that
+    #: declares no cap gets MAX_WINDOW_S.
+    max_window_s: int = 0
     stats: HistoryStats = field(default_factory=HistoryStats)
     _stop: bool = False
+
+    def __post_init__(self) -> None:
+        if self.max_window_s <= 0:
+            self.max_window_s = int(
+                getattr(self.client, "max_window_s", MAX_WINDOW_S) or MAX_WINDOW_S
+            )
 
     def request_stop(self, *_: object) -> None:
         self._stop = True
@@ -96,24 +112,20 @@ class HistoryRecorder:
     # ------------------------------------------------------------------ fetch
     def fetch(self, ticker: str, series: str, *,
               start_ts: int, end_ts: int) -> list[dict[str, Any]]:
-        """One market's candles over a window, walked in <=MAX_WINDOW_S chunks."""
+        """One market's candles over a window, walked in <=max_window_s chunks.
+
+        The chunking stays HERE rather than inside the source because the stop
+        flag has to be checked between chunks: a backfill of a long-lived market
+        is minutes of requests, and a source that swallowed the whole window
+        would make SIGINT wait for all of them.
+        """
         out: list[dict[str, Any]] = []
         lo = start_ts
         while lo < end_ts and not self._stop:
-            hi = min(lo + MAX_WINDOW_S, end_ts)
-            params = {
-                "start_ts": lo,
-                "end_ts": hi,
-                "period_interval": self.period_minutes,
-                # The public host is CloudFront and serves cached bodies with an
-                # `age` of up to 13s; a unique parameter forces a fresh read.
-                # Harmless for history, and it keeps one code path.
-                "_cb": uuid.uuid4().hex,
-            }
-            data = self.client._request(
-                "GET", f"/series/{series}/markets/{ticker}/candlesticks",
-                params=params)
-            out.extend(data.get("candlesticks") or [])
+            hi = min(lo + self.max_window_s, end_ts)
+            out.extend(self.client.candles(
+                ticker, series,
+                start_ts=lo, end_ts=hi, period_minutes=self.period_minutes))
             lo = hi
             if lo < end_ts:
                 time.sleep(self.sleep_between)
@@ -196,7 +208,7 @@ class HistoryRecorder:
             try:
                 candles = self.fetch(ticker, series,
                                      start_ts=start_ts, end_ts=end_ts + 3600)
-            except KalshiError as exc:
+            except VenueError as exc:
                 self.stats.errors += 1
                 print(f"[history] {ticker}: {exc}", flush=True)
                 continue

@@ -27,13 +27,13 @@ from __future__ import annotations
 import argparse
 import signal
 import time
-import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from core.db import Database
 from core.models import Market, now_us
-from venues.kalshi.client import PROD_BASE, KalshiClient, KalshiError
+from venues.base import QuoteSource, VenueError
+from venues.kalshi.client import PROD_BASE, KalshiClient
 
 KILL_FILE = Path("KILL")
 BATCH = 100          # tickers per request
@@ -197,7 +197,16 @@ def _with_linked_families(db: Database, picked: list[str],
 
 
 class L1Recorder:
-    def __init__(self, db: Database, client: KalshiClient, tickers: list[str]) -> None:
+    """Polls top of book and the public tape for a fixed watchlist.
+
+    `client` is any `venues.base.QuoteSource`: two methods, `market_rows` and
+    `trade_page`.  Both used to be inline `client._request` calls with Kalshi
+    URLs and Kalshi's CloudFront cache-buster spelled out here, which put this
+    venue's wire details in a module that is otherwise about sampling policy.
+    """
+
+    def __init__(self, db: Database, client: QuoteSource,
+                 tickers: list[str]) -> None:
         self.db = db
         self.client = client
         self.tickers = tickers
@@ -255,27 +264,15 @@ class L1Recorder:
         out: list[Market] = []
         for i in range(0, len(self.tickers), BATCH):
             chunk = self.tickers[i : i + BATCH]
-            # CACHE-BUST.  MEASURED: `api.elections.kalshi.com` is CloudFront,
-            # and a plain request is served from cache with an `age` header of
-            # up to 13 seconds -- which is what the "15-second refresh grid"
-            # seen in the archive actually was.  It is the CDN's TTL, not the
-            # venue's book.  Polling faster than the TTL just re-reads the same
-            # cached object, which is why 5s polling looked 3x redundant.
-            #
-            # A unique query parameter forces `x-cache: Miss` on every request.
-            # Measured on a live market (KXBTC15M, ~1,000 trades/min): 4 state
-            # changes per 30 polls with the buster versus 2 without -- twice the
-            # resolution, for free.  It is NOT a substitute for the WebSocket;
-            # the origin has its own cadence and this still undersamples a
-            # millisecond book badly.
-            #
-            # The signature covers `{timestamp}{method}{path}` and EXCLUDES the
-            # query string (venues/kalshi/auth.py), so this cannot break auth.
-            params = {"tickers": ",".join(chunk), "_cb": uuid.uuid4().hex}
-            data = self.client._request("GET", "/markets", params=params)
+            # A fresh read every poll, not a CDN replay.  The source is
+            # responsible for making it fresh; for Kalshi that is a cache-buster
+            # query parameter, measured to double the observed state changes
+            # (see `KalshiClient.market_rows`).  Freshness is a property of the
+            # source, so it is not spelled out here.  This still undersamples a
+            # millisecond book badly and is not a substitute for the WebSocket.
             out.extend(
                 Market.from_api(m, series_ticker=self._series_of(m))
-                for m in data.get("markets", [])
+                for m in self.client.market_rows(chunk)
             )
         if out:
             self.db.append_markets(out, observed_at_us=ts)
@@ -307,11 +304,7 @@ class L1Recorder:
         cursor = None                 # ALWAYS start from the head of the tape
         caught_up = False
         for _ in range(pages):
-            params: dict[str, object] = {"limit": 1000}
-            if cursor:
-                params["cursor"] = cursor
-            data = self.client._request("GET", "/markets/trades", params=params)
-            batch = data.get("trades") or []
+            batch, next_cursor = self.client.trade_page(cursor=cursor)
             for t in batch:
                 tid = str(t.get("trade_id") or "")
                 if not tid:
@@ -333,7 +326,7 @@ class L1Recorder:
                 )
             if caught_up:
                 break                     # the rest of this page is history
-            cursor = data.get("cursor")
+            cursor = next_cursor
             if not cursor or not batch:
                 break
         self._trade_cursor = cursor
@@ -376,7 +369,7 @@ class L1Recorder:
                         f" | {self.stats.report()}",
                         flush=True,
                     )
-            except KalshiError as exc:
+            except VenueError as exc:
                 self.stats.errors += 1
                 print(f"[l1] API error: {exc}", flush=True)
             except Exception as exc:

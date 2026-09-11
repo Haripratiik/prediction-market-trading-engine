@@ -63,16 +63,15 @@ import signal
 import sqlite3
 import sys
 import time
-import uuid
-from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 from core.config import KalshiCredentials, load_settings
 from core.db import Database
 from core.models import Venue, now_us, parse_iso
-from venues.kalshi.client import PROD_BASE, KalshiClient, KalshiError
+from venues.base import SettlementFeed, VenueError
+from venues.kalshi.client import PROD_BASE, KalshiClient
 
 KILL_FILE = Path("KILL")
 
@@ -105,18 +104,6 @@ def describe(outcome: int | None, voided: bool) -> str:
     if outcome is None:
         return "UNRESOLVED"
     return "YES" if outcome == 1 else "NO"
-
-
-class SettlementClient(Protocol):
-    """The slice of a venue client this recorder needs.
-
-    Narrow on purpose: a test double implements two methods and no socket is
-    ever opened.
-    """
-
-    def market_result(self, ticker: str) -> tuple[str, int | None, bool]: ...
-
-    def iter_settlements(self, **params: Any) -> Iterator[dict[str, Any]]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,7 +196,7 @@ class SettlementRecorder:
     def __init__(
         self,
         db: Database,
-        client: SettlementClient,
+        client: SettlementFeed,
         *,
         venue: Venue = Venue.KALSHI,
         limit: int = 200,
@@ -359,9 +346,10 @@ class SettlementRecorder:
     def portfolio_settlements(self) -> dict[str, Settlement]:
         """The account's own settled positions.  Empty in shadow, by construction.
 
-        No credentials means `_request` raises before any socket is opened, so
-        the shadow path costs nothing and is not an error -- it disables the
-        cross-check and says so once.
+        No credentials means the source raises before any socket is opened, so
+        the shadow path costs nothing and is not an error: it disables the
+        cross-check and says so once.  Any `venues.base.VenueError` does that,
+        so a source that is not Kalshi degrades the same way.
         """
         if not self.portfolio:
             return {}
@@ -371,7 +359,7 @@ class SettlementRecorder:
                 s = self.parse_portfolio_row(raw)
                 if s is not None:
                     out.setdefault(s.ticker, s)
-        except KalshiError as exc:
+        except VenueError as exc:
             self.portfolio = False
             print(
                 f"[settle] portfolio settlements unavailable ({exc}); "
@@ -527,15 +515,13 @@ class SettlementRecorder:
                 break
             chunk = tickers[i:i + self.BULK_BATCH]
             try:
-                data = self.client._request(
-                    "GET", "/markets",
-                    params={"tickers": ",".join(chunk), "_cb": uuid.uuid4().hex})
+                rows = self.client.market_rows(chunk)
             except Exception as exc:                    # noqa: BLE001
                 self.stats.errors += 1
                 print(f"[settle] bulk batch failed: {exc}", flush=True)
                 continue
             polled += len(chunk)
-            for m in data.get("markets") or []:
+            for m in rows:
                 s = self._from_market_payload(m)
                 if s is None:
                     continue
@@ -588,7 +574,7 @@ class SettlementRecorder:
             self.stats.polled += 1
             try:
                 market = self.market_settlement(ticker)
-            except KalshiError as exc:
+            except VenueError as exc:
                 # One dead ticker must never stop settlement ingestion for the
                 # rest: an unsettled book is invisible P&L.
                 if exc.status == 404:
@@ -636,7 +622,7 @@ class SettlementRecorder:
                     f"{time.monotonic() - t0:.1f}s | {self.stats.report()}",
                     flush=True,
                 )
-            except KalshiError as exc:
+            except VenueError as exc:
                 self.stats.errors += 1
                 print(f"[settle] API error: {exc}", file=sys.stderr, flush=True)
             except Exception as exc:      # keep the recorder alive

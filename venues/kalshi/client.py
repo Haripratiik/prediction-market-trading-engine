@@ -20,14 +20,16 @@ from __future__ import annotations
 import random
 import threading
 import time
+import uuid
 from datetime import datetime
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 
 from core.models import Event, Market, Series, SettlementSource
+from venues.base import VenueError
 from venues.kalshi.auth import KalshiSigner
 
 PROD_BASE = "https://api.elections.kalshi.com/trade-api/v2"
@@ -112,8 +114,13 @@ def _iso_to_us(value: object) -> int | None:
         return None
 
 
-class KalshiError(RuntimeError):
-    """Non-retryable API error."""
+class KalshiError(VenueError):
+    """Non-retryable API error.
+
+    `VenueError` (which is itself a `RuntimeError`) is the base so that a
+    recorder can catch venue failure without importing this module.  Every
+    existing `except KalshiError` and `except RuntimeError` still matches.
+    """
 
     def __init__(self, status: int, body: str, path: str) -> None:
         super().__init__(f"Kalshi {status} on {path}: {body[:300]}")
@@ -341,6 +348,81 @@ class KalshiClient:
         params["mve_filter"] = mve_filter
         data = self._request("GET", "/markets", params=params)
         return [Market.from_api(m) for m in data.get("markets", [])]
+
+    # ----------------------------------------------- recorder-facing reads
+    # The three methods below exist so that `recorder/` does not have to call
+    # `_request` with a Kalshi URL in it.  Every one of them used to be an
+    # inline private call at the recorder's own call site, which put this
+    # venue's path shapes and its CDN workaround in modules that are otherwise
+    # venue-neutral.  They satisfy `venues.base.MarketRowSource`,
+    # `QuoteSource` and `CandleSource` structurally; nothing here imports those.
+
+    def market_rows(self, tickers: Sequence[str]) -> list[dict[str, Any]]:
+        """Raw `/markets` rows for named tickers, freshly fetched.
+
+        Rows rather than `Market` objects because two callers want different
+        fields: `recorder.l1` parses the quote, `recorder.settlements` reads
+        `status` / `result` / `settlement_ts`, and `Market` carries only the
+        first of those three.
+
+        CACHE-BUST.  MEASURED: `api.elections.kalshi.com` is CloudFront and a
+        plain request is served from cache with an `age` header of up to 13
+        seconds, which is what the "15-second refresh grid" in the archive
+        actually was.  It is the CDN's TTL, not the venue's book.  A unique
+        query parameter forces `x-cache: Miss`: on a live market (KXBTC15M,
+        ~1,000 trades/min) that measured 4 state changes per 30 polls with the
+        buster against 2 without, twice the resolution for free.  The signature
+        covers `{timestamp}{method}{path}` and EXCLUDES the query string
+        (venues/kalshi/auth.py), so it cannot break auth.
+        """
+        data = self._request("GET", "/markets", params={
+            "tickers": ",".join(tickers),
+            "_cb": uuid.uuid4().hex,
+        })
+        return list(data.get("markets") or [])
+
+    def trade_page(self, *, cursor: str | None = None,
+                   limit: int = 1000) -> tuple[list[dict[str, Any]], str | None]:
+        """One page of the PUBLIC trade tape, newest first, plus the next cursor.
+
+        `taker_side` is labelled on every print, so no Lee-Ready sign inference
+        is needed.  No cache-buster here: the caller restarts from the head of
+        the tape every poll and stops at the first trade it already holds, so a
+        stale page is caught by the dedupe rather than by the CDN.
+        """
+        params: dict[str, Any] = {"limit": limit}
+        if cursor:
+            params["cursor"] = cursor
+        data = self._request("GET", "/markets/trades", params=params)
+        return list(data.get("trades") or []), (data.get("cursor") or None)
+
+    #: Kalshi rejects candle windows wider than this for 1-minute bars, so a
+    #: long-lived market has to be walked in chunks.  Read by
+    #: `recorder.history.HistoryRecorder`, which does the walking, because a
+    #: source that clamped the window silently would turn a long backfill into a
+    #: short one with no error.
+    max_window_s: int = 7 * 86_400
+
+    def candles(self, ticker: str, series: str, *, start_ts: int, end_ts: int,
+                period_minutes: int = 1) -> list[dict[str, Any]]:
+        """1-minute OHLC for one market over ONE window, both sides of the book.
+
+        PUBLIC and unauthenticated, and it works on ALREADY-SETTLED markets,
+        which is the only reason a calibration set can be assembled in an
+        afternoon instead of over the months it takes to watch that many
+        markets settle.
+        """
+        data = self._request(
+            "GET", f"/series/{series}/markets/{ticker}/candlesticks",
+            params={
+                "start_ts": start_ts,
+                "end_ts": end_ts,
+                "period_interval": period_minutes,
+                # Same CloudFront read-through as `market_rows`.  Harmless on
+                # immutable history, and it keeps one code path.
+                "_cb": uuid.uuid4().hex,
+            })
+        return list(data.get("candlesticks") or [])
 
     def get_orderbook(self, ticker: str, *, depth: int = 10) -> dict[str, Any]:
         """FULL L2 depth, and it is PUBLIC.  No credentials required.
